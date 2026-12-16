@@ -16,6 +16,8 @@ import datetime as dt
 import math
 import json
 import os
+import queue
+import threading
 import random
 import sys
 import time
@@ -25,10 +27,25 @@ import font5x7 as F
 
 # ---------------------------------------------------------------- settings
 
-# Nothing is written anywhere by default. append_log() below is a complete,
-# tested writer kept ready for the day this points at an Obsidian vault:
-# set LOG_SESSIONS to a folder and finished sessions start landing there.
-LOG_SESSIONS = None
+# SecondBrain build: every focus block is written to the vault's focus log,
+# one line per session in logs/focus/YYYY-MM-DD.md (the day it started):
+#
+#   - HH:MM | 25m | task | category | outcome
+#
+# which is exactly what LifeBot's !log writes and its !stats / !today read.
+# "auto" finds the vault by walking up from this file to the folder that
+# holds .obsidian. POMOTORO_VAULT (a path, or "off") or "vault" in state.json
+# override it. Breaks are never logged: they would read as focus time.
+# (append_log below is upstream's monthly Dataview writer, kept but unused.)
+LOG_SESSIONS = "auto"
+FOCUS_CATEGORIES = ("deep", "admin", "meeting", "coaching", "personal")
+FOCUS_OUTCOMES = ("done", "partial", "quit")
+DEFAULT_CATEGORY = "deep"
+MIN_LOG_SECONDS = 60            # a timer abandoned inside a minute is a misfire
+                                # (one that runs out is always logged, even a short test)
+REVIEW_TIMEOUT_MS = 15 * 60 * 1000   # an ignored review panel saves and closes
+TRAY = True                     # an icon in the taskbar's notification area
+VAULT_NAME = "SecondBrain"      # for the obsidian:// link in the tray menu
 LOG_DIR = os.path.join(os.path.expanduser("~"), "Notes", "Pomodoro")
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "state.json")
@@ -283,6 +300,109 @@ def append_log(task, seconds, mode="work", when=None, log_dir=LOG_DIR):
     return path
 
 
+def find_vault(start=None):
+    """The vault focus sessions are written to, or None to log nothing."""
+    env = os.environ.get("POMOTORO_VAULT", "").strip()
+    if env.lower() in ("off", "none", "0"):
+        return None
+    if env:
+        return env if os.path.isdir(env) else None
+    saved = load_state().get("vault")
+    if isinstance(saved, str) and os.path.isdir(saved):
+        return saved
+    d = os.path.abspath(start or HERE)
+    while True:
+        if os.path.isdir(os.path.join(d, ".obsidian")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def _clean(text):
+    """One line, no pipes: a pipe would shift every field after it."""
+    return " ".join(str(text or "").replace("|", "/").split())
+
+
+def split_tag(task):
+    """'hr fix #admin' -> ('hr fix', 'admin'); the first #tag is the category."""
+    words, tag = [], None
+    for w in (task or "").split():
+        if tag is None and w.startswith("#") and len(w) > 1:
+            tag = w[1:].lower()
+        else:
+            words.append(w)
+    return " ".join(words), tag
+
+
+def focus_line(start, seconds, task, category, outcome):
+    """One session in the vault's focus-log format (System/focus-log-format)."""
+    mins = max(1, round(seconds / 60))
+    return (f"- {start:%H:%M} | {mins}m | {_clean(task) or 'focus'} | "
+            f"{_clean(category).lower() or 'uncategorised'} | "
+            f"{_clean(outcome).lower() or 'done'}")
+
+
+def focus_path(vault, start):
+    return os.path.join(vault, "logs", "focus", f"{start:%Y-%m-%d}.md")
+
+
+def write_focus(vault, start, seconds, task, category, outcome):
+    """Append one session to that day's focus log; returns (path, line)."""
+    path = focus_path(vault, start)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    line = focus_line(start, seconds, task, category, outcome)
+    lead = ""
+    if os.path.exists(path) and os.path.getsize(path):
+        with open(path, "rb") as fh:
+            fh.seek(-1, 2)
+            if fh.read(1) != b"\n":
+                lead = "\n"
+    with open(path, "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(lead + line + "\n")
+    return path, line
+
+
+def rewrite_focus(path, old, new):
+    """Swap the session's line for its corrected one (the last match wins)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        lines = []
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i] == old:
+            lines[i] = new
+            break
+    else:
+        lines.append(new)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def guess_category(task, tag=None):
+    """#tag, else what this task was filed under last time, else the last one."""
+    if tag:
+        return tag
+    state = load_state()
+    known = state.get("categories")
+    if isinstance(known, dict) and task and task.lower() in known:
+        return str(known[task.lower()])
+    return str(state.get("last_category") or DEFAULT_CATEGORY)
+
+
+def remember_category(task, category):
+    state = load_state()
+    known = state.get("categories")
+    known = known if isinstance(known, dict) else {}
+    if task:
+        known[task.lower()] = category
+        if len(known) > 200:                # keep state.json small
+            known = dict(list(known.items())[-200:])
+    save_state(last_category=category, categories=known)
+
+
 def load_state():
     # utf-8-sig, not utf-8: a file written by another tool may carry a byte-order
     # mark, and json.load reads that as a syntax error and loses the settings.
@@ -386,7 +506,98 @@ def _beep_wav():
     return _wav(_beep_samples())
 
 
+# SecondBrain build: the finish sound is a choice, kept in state.json and set
+# from the tray menu. "beep" is upstream's measured alarm; the others are soft
+# and resolve on a major chord, so the end of a block sounds like a job done
+# rather than an alarm going off.
+SOUNDS = ("chime", "bowl", "kalimba", "beep", "off")
+DEFAULT_SOUND = "chime"
+SOFT_PEAK = 0.42                # the soft sounds at 100% volume
+VOLUMES = (100, 75, 50, 35, 25, 15, 10, 5, 2)   # percent, from the tray menu
+DEFAULT_VOLUME = 25
+
+
+def _tone(out, at_s, hz, amp, decay_s, partials=((1, 1.0),), attack_s=0.012):
+    """Add one struck note into out: a quick swell, then a long fade.
+
+    partials are (multiple of hz, level) pairs; higher ones fade faster, the
+    way a real bar or bell loses its brightness before its body.
+    """
+    start = int(at_s * RATE)
+    attack = max(1, int(attack_s * RATE))
+    for k, lvl in partials:
+        f = hz * k
+        if f >= RATE / 2:
+            continue
+        tau = decay_s / (1 + 0.6 * (k - 1))
+        w = 2 * math.pi * f / RATE
+        for i in range(len(out) - start):
+            env = (i / attack) if i < attack else math.exp(-(i - attack) / (tau * RATE))
+            if env < 1e-4 and i > attack:
+                break
+            out[start + i] += amp * lvl * env * math.sin(w * i)
+
+
+def _finish_samples(kind, volume=100):
+    """The finish sound, exactly SHOWER_MS long, faded to silence at the end."""
+    gain = max(0, min(100, volume)) / 100
+    n = int(RATE * SHOWER_MS / 1000)
+    out = [0.0] * n
+    if kind == "chime":
+        # a rising G-C-E-G, then the C major chord rings out underneath
+        warm = ((1, 1.0), (2, 0.22), (3, 0.06))
+        for i, hz in enumerate((392.0, 523.25, 659.26, 783.99)):
+            _tone(out, 0.16 * i, hz, 0.8 - 0.1 * i, 1.1, warm)
+        for hz in (261.63, 392.0, 523.25):
+            _tone(out, 0.62, hz, 0.22, 1.4, ((1, 1.0), (2, 0.1)), attack_s=0.08)
+    elif kind == "bowl":
+        # a singing bowl: low, slightly inharmonic partials, a slow shimmer
+        # from two near-identical tones beating against each other
+        bowl = ((1, 1.0), (2.71, 0.35), (5.12, 0.12))
+        _tone(out, 0.0, 220.0, 0.7, 2.2, bowl, attack_s=0.02)
+        _tone(out, 0.0, 221.6, 0.45, 2.2, ((1, 1.0),), attack_s=0.02)
+        _tone(out, 0.0, 330.0, 0.18, 1.6, ((1, 1.0),), attack_s=0.15)
+    elif kind == "kalimba":
+        # two soft plucks up a fifth, then home an octave above: done, done, done
+        pluck = ((1, 1.0), (4.0, 0.08))
+        for at, hz, amp in ((0.0, 523.25, 0.75), (0.22, 783.99, 0.7),
+                            (0.5, 1046.5, 0.65)):
+            _tone(out, at, hz, amp, 0.55, pluck, attack_s=0.004)
+        _tone(out, 0.5, 523.25, 0.25, 1.2, ((1, 1.0),), attack_s=0.03)
+    elif kind == "beep":
+        beep = _beep_samples()
+        period = int(RATE * BEEP_PERIOD_MS / 1000)
+        for at in range(0, n, period):
+            out[at:at + len(beep)] = beep[:n - at]
+        return [v * gain for v in out]
+    else:
+        return out                      # "off": silence, same length
+    tail = int(RATE * 0.35)             # never stop on a jump, or it clicks
+    for i in range(tail):
+        out[n - tail + i] *= 0.5 * (1 + math.cos(math.pi * i / tail))
+    loud = max(abs(v) for v in out) or 1.0
+    return [v * SOFT_PEAK * gain / loud for v in out]
+
+
+def current_sound():
+    name = load_state().get("sound")
+    return name if name in SOUNDS else DEFAULT_SOUND
+
+
+def current_volume():
+    vol = load_state().get("volume")
+    return vol if vol in VOLUMES else DEFAULT_VOLUME
+
+
+def _alarm_name():
+    return f"alarm-{current_sound()}-{current_volume()}"
+
+
 def _alarm_wav():
+    return _wav(_finish_samples(current_sound(), current_volume()))
+
+
+def _upstream_alarm_wav():
     """The whole alarm as a single waveform, exactly as long as the rain.
 
     This used to be one PlaySound per beep, fired from a thread that aimed at
@@ -477,7 +688,29 @@ def sweep_stale_sounds():
 
 
 def play_alarm():
-    _play("alarm", _alarm_wav)
+    if current_sound() == "off":
+        return
+    _play(_alarm_name(), _alarm_wav)
+
+
+def set_sound(name):
+    """Choose the finish sound; plays it once so you hear what you picked."""
+    if name not in SOUNDS:
+        return
+    save_state(sound=name)
+    stop_alarm()
+    if name != "off":
+        _play(_alarm_name(), _alarm_wav)
+
+
+def set_volume(percent):
+    """Choose the finish volume; plays the sound once at the new level."""
+    if percent not in VOLUMES:
+        return
+    save_state(volume=percent)
+    stop_alarm()
+    if current_sound() != "off":
+        _play(_alarm_name(), _alarm_wav)
 
 
 def stop_alarm():
@@ -500,7 +733,8 @@ def warm_sound():
     """
     global _SOUND_ERROR
     try:
-        _sound_file("alarm", _alarm_wav)
+        if current_sound() != "off":
+            _sound_file(_alarm_name(), _alarm_wav)
         _play("hush", _hush_wav)
     except Exception as exc:
         _SOUND_ERROR = exc
@@ -666,6 +900,18 @@ class Totoro:
         self.pending = None                     # queued, not started
         self.loaded = None                      # what reset() put on screen
         self.session_kind = "work"              # what the running timer is
+        self.vault = find_vault() if LOG_SESSIONS == "auto" else LOG_SESSIONS
+        self.started_at = None                  # wall clock start of a focus block
+        self.review = None                      # the open "how did it go" panel
+        self.hidden = False                     # put away from the tray menu
+        self.tray = None
+        if TRAY:
+            try:
+                self.tray = Tray(os.path.join(HERE, "totoro.ico"))
+                if not self.tray.ok:
+                    self.tray = None
+            except Exception:
+                self.tray = None
         try:
             self.summon = ctypes.windll.kernel32.CreateEventW(
                 None, False, False, SUMMON_EVENT)
@@ -744,6 +990,7 @@ class Totoro:
         self.apply_layer()
         self.blink()
         self.watch_summon()
+        self.watch_tray()
         self.tick()
 
     # -- window layer -----------------------------------------------------
@@ -770,6 +1017,7 @@ class Totoro:
 
     def show_me(self):
         """Bring him to the front and leave him there, arrow up."""
+        self.unhide()
         if not self.pinned:
             self.pinned = True
             save_state(pinned=True)
@@ -779,6 +1027,100 @@ class Totoro:
         except tk.TclError:
             pass
         self.last_paint = None
+
+    def unhide(self):
+        if self.hidden:
+            self.hidden = False
+            try:
+                self.root.deiconify()
+                self.root.overrideredirect(True)
+            except tk.TclError:
+                pass
+
+    def hide(self):
+        if not self.hidden:
+            self.hidden = True
+            try:
+                self.root.withdraw()
+            except tk.TclError:
+                pass
+
+    def tray_command(self, cmd):
+        if cmd == "show":
+            if self.hidden or not self.pinned:
+                self.show_me()
+            else:
+                self.hide()
+        elif cmd == "pin":
+            self.unhide()
+            self.toggle_pin()
+        elif cmd == "pause" and self.state in (RUNNING, PAUSED):
+            if self.state == RUNNING:
+                self.state, self.left = PAUSED, self.ends_at - time.monotonic()
+            else:
+                self.state = RUNNING
+                self.ends_at = time.monotonic() + self.left
+        elif cmd == "stop" and self.state in (RUNNING, PAUSED):
+            self.unhide()
+            self.reset_to_standard()
+        elif cmd == "log":
+            self.open_focus_log()
+        elif cmd.startswith("sound:"):
+            set_sound(cmd.split(":", 1)[1])
+        elif cmd.startswith("volume:"):
+            set_volume(int(cmd.split(":", 1)[1]))
+        elif cmd == "quit":
+            if self.state == DONE:
+                self.reset()
+            self.quit()
+            return
+        self.last_paint = None
+
+    def open_focus_log(self):
+        """Today's focus log in Obsidian, or in the default editor if that fails."""
+        day = dt.date.today()
+        rel = f"logs/focus/{day:%Y-%m-%d}"
+        try:
+            from urllib.parse import quote
+            os.startfile(f"obsidian://open?vault={quote(VAULT_NAME)}&file={quote(rel)}")
+        except Exception:
+            if self.vault:
+                try:
+                    os.startfile(os.path.join(self.vault, *rel.split("/")) + ".md")
+                except Exception:
+                    pass
+
+    def watch_tray(self):
+        """Drain the tray's menu picks and keep its menu and tooltip current."""
+        if not self.tray:
+            return
+        try:
+            while True:
+                self.tray_command(self.tray.commands.get_nowait())
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return                              # he has been closed
+        lab = self.tray.labels
+        lab["show"] = ("Show Totoro" if self.hidden or not self.pinned
+                       else "Hide Totoro")
+        lab["pin"] = self.pinned
+        lab["sound"] = current_sound()
+        lab["volume"] = current_volume()
+        lab["pause"] = {RUNNING: "Pause", PAUSED: "Resume"}.get(self.state)
+        lab["stop"] = "Stop and log" if self.state in (RUNNING, PAUSED) else None
+        if self.state in (RUNNING, PAUSED):
+            what = (self.task or "focus") if self.session_kind == "work" else "break"
+            tip = f"Pomotoro: {fmt_clock(self.left)} left, {what}"
+            if self.state == PAUSED:
+                tip += " (paused)"
+        else:
+            tip = "Pomotoro"
+        self.tray.set_tip(tip)
+        try:
+            self.root.after(250, self.watch_tray)
+        except tk.TclError:
+            pass
 
     def watch_summon(self):
         """Opening the shortcut again signals this; come out of hiding."""
@@ -1057,6 +1399,13 @@ class Totoro:
         """
         if self.state == DONE:
             return
+        if self.state in (RUNNING, PAUSED):
+            self.log_session("quit", ask=False)  # closing mid-block still counts
+        if self.review:
+            self.review.close()
+        if self.tray:
+            self.tray.stop()
+            self.tray = None
         stop_alarm()
         self.root.destroy()
 
@@ -1124,6 +1473,7 @@ class Totoro:
         self.editing = None
         self.left = float(self.total)
         self.ends_at = time.monotonic() + self.total
+        self.started_at = dt.datetime.now() if self.session_kind == "work" else None
         self.state = RUNNING
         self.draw_wedge(0.0)
         warm_sound()                # so the first beep is not behind zero
@@ -1131,6 +1481,8 @@ class Totoro:
 
     def reset_to_standard(self):
         """Abandon a running timer and go back to the default screen."""
+        if self.state in (RUNNING, PAUSED):
+            self.log_session("quit")         # stopped early: logged, then asked
         self.pending = None                  # throwing it away breaks the chain
         self.loaded = None
         self.session_kind = "work"
@@ -1177,13 +1529,48 @@ class Totoro:
         play_alarm()
         self.draw_wedge(1.0)
         self.show_me()                          # front and centre, and stays
-        if LOG_SESSIONS:                        # off unless aimed at a vault
-            append_log(self.task or "focus", self.total, self.session_kind,
-                       log_dir=LOG_SESSIONS)
+        self.log_session("done")                # straight into logs/focus
         self.queue_next()
         self.dance_seq += 1
         self.shower(0, self.dance_seq)
         self.last_paint = None
+
+    def focused_seconds(self):
+        left = self.left
+        if self.state == RUNNING:
+            left = self.ends_at - time.monotonic()
+        return max(0.0, self.total - max(0.0, left))     # pauses do not count
+
+    def log_session(self, outcome, ask=True):
+        """Write the focus block that just ended, then offer to correct it.
+
+        The line is written straight away with a best guess for category and
+        outcome, so nothing is lost if the panel is ignored; the panel only
+        rewrites that one line if something was changed.
+        """
+        start, self.started_at = self.started_at, None
+        if not self.vault or self.session_kind != "work" or start is None:
+            return None
+        seconds = self.focused_seconds()
+        if outcome == "quit" and seconds < MIN_LOG_SECONDS:
+            return None                         # a misfire, not a session
+        task, tag = split_tag(self.task)
+        category = guess_category(task, tag)
+        try:
+            path, line = write_focus(self.vault, start, seconds, task,
+                                     category, outcome)
+            remember_category(task, category)
+        except OSError:
+            return None                         # never die over a log line
+        if ask:
+            try:
+                if self.review:
+                    self.review.save()
+                self.review = Review(self, path, line, start, seconds, task,
+                                     category, outcome)
+            except tk.TclError:
+                self.review = None
+        return line
 
     def rest_at(self, zoom, dx=0, dy=0):
         """Pin the sprite by its bottom-right corner, and move his face with it.
@@ -1369,11 +1756,331 @@ class Totoro:
         self.tick_id = self.root.after(gap, self.tick)
 
 
+class Review:
+    """A small panel beside him: what did that block go into, how did it go.
+
+    Enter saves, Esc keeps what was already written. Ignored, it saves itself
+    after REVIEW_TIMEOUT_MS so it never sits on the screen forever.
+    """
+
+    def __init__(self, owner, path, line, start, seconds, task, category, outcome):
+        self.owner, self.path, self.line = owner, path, line
+        self.start, self.seconds = start, seconds
+        self.category, self.outcome = category, outcome
+        font = ("Consolas", 10)
+        bold = ("Consolas", 10, "bold")
+        top = self.top = tk.Toplevel(owner.root)
+        top.overrideredirect(True)
+        top.configure(bg=DISC_EDGE)
+        try:
+            top.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        box = tk.Frame(top, bg=DISC_DARK, padx=10, pady=8)
+        box.pack(padx=2, pady=2)
+        mins = max(1, round(seconds / 60))
+        tk.Label(box, text=f"LOGGED {mins} MIN  {start:%H:%M}", font=bold,
+                 bg=DISC_DARK, fg=CREAM).pack(anchor="w")
+        self.task = tk.Entry(box, font=font, width=30, bg=INK, fg=CREAM,
+                             insertbackground=CREAM, relief="flat")
+        self.task.insert(0, task or "focus")
+        self.task.pack(fill="x", pady=(6, 6), ipady=2)
+        cats = list(FOCUS_CATEGORIES)
+        if category not in cats:
+            cats.append(category)
+        self.cat_buttons = self.row(box, cats, "category", font)
+        self.out_buttons = self.row(box, FOCUS_OUTCOMES, "outcome", font)
+        tk.Label(box, text="enter save   esc keep", font=("Consolas", 8),
+                 bg=DISC_DARK, fg=TAN).pack(anchor="e", pady=(4, 0))
+        for w in (top, self.task):
+            w.bind("<Return>", lambda e: self.save())
+            w.bind("<KP_Enter>", lambda e: self.save())
+            w.bind("<Escape>", lambda e: self.close())
+        self.paint()
+        self.place()
+        self.timer = top.after(REVIEW_TIMEOUT_MS, self.save)
+        try:
+            top.focus_force()
+            self.task.focus_set()
+            self.task.select_range(0, "end")
+        except tk.TclError:
+            pass
+
+    def row(self, parent, values, field, font):
+        frame = tk.Frame(parent, bg=DISC_DARK)
+        frame.pack(anchor="w", pady=2)
+        buttons = {}
+        for v in values:
+            b = tk.Label(frame, text=v, font=font, padx=5, pady=1, cursor="hand2")
+            b.pack(side="left", padx=(0, 3))
+            b.bind("<Button-1>", lambda e, f=field, v=v: self.pick(f, v))
+            buttons[v] = b
+        return buttons
+
+    def pick(self, field, value):
+        setattr(self, field, value)
+        self.paint()
+
+    def paint(self):
+        for chosen, buttons in ((self.category, self.cat_buttons),
+                                (self.outcome, self.out_buttons)):
+            for v, b in buttons.items():
+                on = v == chosen
+                b.configure(bg=CREAM if on else INK, fg=INK if on else TAN)
+
+    def place(self):
+        """Just above him, right edges lined up; beside him if that is off screen."""
+        top, root = self.top, self.owner.root
+        top.update_idletasks()
+        w, h = top.winfo_reqwidth(), top.winfo_reqheight()
+        rx, ry = root.winfo_rootx(), root.winfo_rooty()
+        x = rx + self.owner.win_w - w
+        y = ry + self.owner.oy - h - 6
+        if y < 0:
+            x = rx + self.owner.ox - w - 6
+            y = ry + self.owner.win_h - h
+        top.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    def save(self):
+        if not self.top:
+            return
+        task = self.task.get()
+        task, tag = split_tag(task)
+        category = tag or self.category
+        new = focus_line(self.start, self.seconds, task, category, self.outcome)
+        try:
+            if new != self.line:
+                rewrite_focus(self.path, self.line, new)
+                self.line = new
+            remember_category(task, category)
+        except OSError:
+            pass
+        self.close()
+
+    def close(self):
+        if not self.top:
+            return
+        top, self.top = self.top, None
+        try:
+            top.after_cancel(self.timer)
+            top.destroy()
+        except tk.TclError:
+            pass
+        if self.owner.review is self:
+            self.owner.review = None
+
+
+# ------------------------------------------------------------------- tray
+
+
+class Tray:
+    """An icon in the notification area ("Show hidden icons") with a menu.
+
+    Win32 through ctypes, like everything else here: a hidden window on its
+    own thread owns the icon and runs a message loop. Tk is not thread-safe,
+    so the thread never touches the widget; it puts menu picks on a queue the
+    widget drains on its own clock. `labels` is the other direction: the
+    widget writes what the menu should say, the thread only reads it.
+    """
+    WM_TRAY = 0x8000 + 1            # WM_APP + 1
+    WM_TIP = 0x8000 + 2
+    IDS = ("show", "pause", "stop", "log", "pin", "quit")
+
+    def __init__(self, icon_path, tip="Pomotoro"):
+        self.icon_path, self.tip = icon_path, tip
+        self.commands = queue.Queue()
+        self.labels = {"show": "Hide Totoro", "pause": None, "stop": None,
+                       "pin": False}
+        self.hwnd = None
+        self.ok = False
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self.run, name="tray", daemon=True)
+        self.thread.start()
+        self.ready.wait(3)
+
+    def run(self):
+        try:
+            self._run()
+        except Exception:
+            self.ok = False
+        finally:
+            self.ready.set()
+
+    def _run(self):
+        from ctypes import wintypes as W
+        u32, sh, k32 = ctypes.windll.user32, ctypes.windll.shell32, ctypes.windll.kernel32
+        LRESULT = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+        u32.DefWindowProcW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+        u32.DefWindowProcW.restype = LRESULT
+        u32.CreateWindowExW.restype = W.HWND
+        u32.CreateWindowExW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD,
+                                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, W.HWND, W.HMENU,
+                                        W.HINSTANCE, W.LPVOID]
+        u32.LoadImageW.restype = W.HANDLE
+        u32.LoadImageW.argtypes = [W.HINSTANCE, W.LPCWSTR, W.UINT, ctypes.c_int,
+                                   ctypes.c_int, W.UINT]
+        u32.CreatePopupMenu.restype = W.HMENU
+        u32.AppendMenuW.argtypes = [W.HMENU, W.UINT, ctypes.c_size_t, W.LPCWSTR]
+        u32.CreatePopupMenu.argtypes = []
+        u32.TrackPopupMenu.argtypes = [W.HMENU, W.UINT, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, W.HWND, W.LPVOID]
+        u32.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+        u32.DestroyMenu.argtypes = [W.HMENU]
+        u32.SetForegroundWindow.argtypes = [W.HWND]
+        u32.DestroyWindow.argtypes = [W.HWND]
+        k32.GetModuleHandleW.restype = W.HMODULE
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("a", W.DWORD), ("b", W.WORD), ("c", W.WORD),
+                        ("d", ctypes.c_ubyte * 8)]
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [("cbSize", W.DWORD), ("hWnd", W.HWND), ("uID", W.UINT),
+                        ("uFlags", W.UINT), ("uCallbackMessage", W.UINT),
+                        ("hIcon", W.HICON), ("szTip", W.WCHAR * 128),
+                        ("dwState", W.DWORD), ("dwStateMask", W.DWORD),
+                        ("szInfo", W.WCHAR * 256), ("uVersion", W.UINT),
+                        ("szInfoTitle", W.WCHAR * 64), ("dwInfoFlags", W.DWORD),
+                        ("guidItem", GUID), ("hBalloonIcon", W.HICON)]
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", W.UINT), ("lpfnWndProc", WNDPROC),
+                        ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                        ("hInstance", W.HINSTANCE), ("hIcon", W.HICON),
+                        ("hCursor", W.HANDLE), ("hbrBackground", W.HBRUSH),
+                        ("lpszMenuName", W.LPCWSTR), ("lpszClassName", W.LPCWSTR)]
+
+        sh.Shell_NotifyIconW.argtypes = [W.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+        NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+        NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
+        MF_STRING, MF_SEPARATOR, MF_CHECKED, MF_GRAYED = 0, 0x800, 0x8, 0x1
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_NONOTIFY = 0x100, 0x2, 0x80
+        WM_DESTROY, WM_CLOSE = 0x2, 0x10
+        WM_LBUTTONUP, WM_RBUTTONUP, WM_CONTEXTMENU = 0x202, 0x205, 0x7B
+        taskbar_created = u32.RegisterWindowMessageW("TaskbarCreated")
+        hinst = k32.GetModuleHandleW(None)
+
+        hicon = None
+        if self.icon_path and os.path.exists(self.icon_path):
+            hicon = u32.LoadImageW(None, self.icon_path, 1, 0, 0, 0x10 | 0x40)
+        if not hicon:
+            hicon = u32.LoadIconW(None, ctypes.c_void_p(32512))   # IDI_APPLICATION
+
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.uID = 1
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = self.WM_TRAY
+        nid.hIcon = hicon
+        nid.szTip = self.tip[:127]
+
+        def menu():
+            m = u32.CreatePopupMenu()
+            lab = dict(self.labels)
+            u32.AppendMenuW(m, MF_STRING, 1, lab["show"])
+            u32.AppendMenuW(m, MF_STRING | (MF_CHECKED if lab["pin"] else 0), 5,
+                            "Keep on top")
+            u32.AppendMenuW(m, MF_SEPARATOR, 0, None)
+            u32.AppendMenuW(m, MF_STRING | (0 if lab["pause"] else MF_GRAYED), 2,
+                            lab["pause"] or "Pause")
+            u32.AppendMenuW(m, MF_STRING | (0 if lab["stop"] else MF_GRAYED), 3,
+                            lab["stop"] or "Stop and log")
+            u32.AppendMenuW(m, MF_SEPARATOR, 0, None)
+            u32.AppendMenuW(m, MF_STRING, 4, "Open today's focus log")
+            sub = u32.CreatePopupMenu()
+            for j, name in enumerate(SOUNDS):
+                u32.AppendMenuW(sub, MF_STRING | (MF_CHECKED if lab.get("sound") == name else 0),
+                                100 + j, name.capitalize())
+            u32.AppendMenuW(m, 0x10, sub, "Finish sound")     # MF_POPUP
+            vol = u32.CreatePopupMenu()
+            for j, pct in enumerate(VOLUMES):
+                u32.AppendMenuW(vol, MF_STRING | (MF_CHECKED if lab.get("volume") == pct else 0),
+                                200 + j, f"{pct}%")
+            u32.AppendMenuW(m, 0x10, vol, "Volume")
+            u32.AppendMenuW(m, MF_SEPARATOR, 0, None)
+            u32.AppendMenuW(m, MF_STRING, 6, "Quit")
+            pt = W.POINT()
+            u32.GetCursorPos(ctypes.byref(pt))
+            u32.SetForegroundWindow(self.hwnd)     # or the menu never closes
+            pick = u32.TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                                      pt.x, pt.y, 0, self.hwnd, None)
+            u32.PostMessageW(self.hwnd, 0, 0, 0)
+            u32.DestroyMenu(m)
+            if 1 <= pick <= len(self.IDS):
+                self.commands.put(self.IDS[pick - 1])
+            elif 100 <= pick < 100 + len(SOUNDS):
+                self.commands.put("sound:" + SOUNDS[pick - 100])
+            elif 200 <= pick < 200 + len(VOLUMES):
+                self.commands.put(f"volume:{VOLUMES[pick - 200]}")
+
+        def proc(hwnd, msg, wparam, lparam):
+            if msg == self.WM_TRAY:
+                event = lparam & 0xFFFF
+                if event == WM_LBUTTONUP:
+                    self.commands.put("show")
+                elif event in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                    menu()
+                return 0
+            if msg == self.WM_TIP:
+                nid.szTip = self.tip[:127]
+                sh.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+                return 0
+            if msg == taskbar_created and taskbar_created:
+                sh.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))   # explorer restarted
+                return 0
+            if msg == WM_CLOSE:
+                u32.DestroyWindow(hwnd)
+                return 0
+            if msg == WM_DESTROY:
+                sh.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+                u32.PostQuitMessage(0)
+                return 0
+            return u32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        self._proc = WNDPROC(proc)                  # keep it alive
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._proc
+        wc.hInstance = hinst
+        wc.lpszClassName = f"PomotoroTray{os.getpid()}"
+        u32.RegisterClassW(ctypes.byref(wc))
+        self.hwnd = u32.CreateWindowExW(0, wc.lpszClassName, "Pomotoro tray", 0,
+                                        0, 0, 0, 0, None, None, hinst, None)
+        nid.hWnd = self.hwnd
+        self.ok = bool(self.hwnd) and bool(sh.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+        self.ready.set()
+        msg = W.MSG()
+        while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            u32.TranslateMessage(ctypes.byref(msg))
+            u32.DispatchMessageW(ctypes.byref(msg))
+
+    def set_tip(self, tip):
+        if tip != self.tip and self.hwnd:
+            self.tip = tip
+            try:
+                ctypes.windll.user32.PostMessageW(self.hwnd, self.WM_TIP, 0, 0)
+            except Exception:
+                pass
+
+    def stop(self):
+        if self.hwnd:
+            try:
+                ctypes.windll.user32.PostMessageW(self.hwnd, 0x10, 0, 0)  # WM_CLOSE
+            except Exception:
+                pass
+            self.thread.join(2)
+            self.hwnd = None
+
+
 # -------------------------------------------------------------------- test
 
 
 def selftest():
+    import re
     import tempfile
+    globals()["LOG_SESSIONS"] = None        # the checks must never touch a vault
+    globals()["TRAY"] = False               # nor leave an icon in the tray
 
     assert fmt_clock(0) == "00:00"
     assert fmt_clock(3000) == "50:00"
@@ -1408,7 +2115,34 @@ def selftest():
         # the mode field is what lets a query tally focus without the breaks
         assert body.count("(pomodoro:: WORK)") == 2
         assert body.count("(pomodoro:: BREAK)") == 1
-        assert LOG_SESSIONS is None, "logging ships off; it is opt-in"
+        # the SecondBrain focus log: LifeBot's own parser has to read it
+        lifebot = re.compile(r"^-\s*(\d{1,2}):(\d{2})\s*\|\s*(\d+)\s*(?:m|min|mins)?"
+                             r"\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*)$")
+        start = dt.datetime(2026, 12, 15, 9, 5)
+        line = focus_line(start, 1490, "HR | fix", "Deep", "done")
+        assert line == "- 09:05 | 25m | HR / fix | deep | done", line
+        assert lifebot.match(line).groups() == ("09", "05", "25", "HR / fix",
+                                                "deep", "done")
+        assert focus_line(start, 30, "", "", "") == (
+            "- 09:05 | 1m | focus | uncategorised | done")
+        assert split_tag("hr fix #Admin") == ("hr fix", "admin")
+        assert split_tag("no tag") == ("no tag", None)
+        os.makedirs(os.path.join(d, "v", ".obsidian"))
+        os.makedirs(os.path.join(d, "v", "System", "pomotoro"))
+        assert find_vault(os.path.join(d, "v", "System", "pomotoro")) == os.path.join(d, "v")
+        vault = os.path.join(d, "v")
+        fp = focus_path(vault, start)
+        os.makedirs(os.path.dirname(fp))
+        with open(fp, "w", encoding="utf-8") as fh:
+            fh.write("- 08:00 | 25m | earlier | admin | done")   # no newline
+        path, first = write_focus(vault, start, 1500, "a", "deep", "done")
+        write_focus(vault, start, 600, "b", "admin", "quit")
+        rewrite_focus(path, first, focus_line(start, 1500, "a", "deep", "partial"))
+        rows = open(path, encoding="utf-8").read().splitlines()
+        assert rows == ["- 08:00 | 25m | earlier | admin | done",
+                        "- 09:05 | 25m | a | deep | partial",
+                        "- 09:05 | 10m | b | admin | quit"], rows
+        assert all(lifebot.match(r) for r in rows)
         head = open(write_icon(os.path.join(d, "g.ico")), "rb").read(30)
         assert head[:4] == bytes([0, 0, 1, 0]), "not an .ico container"
         assert bytes([0x89]) + b"PNG" in head, "icon payload must be a PNG"
@@ -1543,7 +2277,7 @@ def selftest():
     if os.environ.get("POMODORO_SKIP_AUDIO_CHECK"):
         print("no audio device assumed: skipping the playback check")
     else:
-        play_alarm()
+        _play("alarm-check", lambda: _wav(_finish_samples("beep")))
         stop_alarm()                        # do not beep for four seconds here
         assert _SOUND_ERROR is None, f"the alarm would not play: {_SOUND_ERROR}"
 
@@ -1551,7 +2285,8 @@ def selftest():
     import io as _io
     import struct as _struct
     import wave as _wave
-    for label, raw in (("beep", _beep_wav()), ("alarm", _alarm_wav())):
+    for label, raw in [("one beep", _beep_wav())] + [
+            (k, _wav(_finish_samples(k))) for k in SOUNDS if k != "off"]:
         wf = _wave.open(_io.BytesIO(raw))
         cnt = wf.getnframes()
         d = _struct.unpack(f"<{cnt}h", wf.readframes(cnt))
@@ -1561,7 +2296,7 @@ def selftest():
         assert max(abs(v) for v in d) < 32700, f"{label} clips"
         # a beep longer than its gap would overlap the next one, and this one
         # is 120 ms of a 500 ms period
-        if label == "beep":
+        if label == "one beep":
             assert cnt / RATE * 1000 < BEEP_PERIOD_MS, \
                 "the beep outlasts the gap between beeps and will overlap itself"
 
@@ -1570,7 +2305,13 @@ def selftest():
     # Both used to depend on a thread hitting a schedule, which a test can only
     # measure against the wall clock and only loosely; in one buffer they are
     # sample positions, and can be read off exactly.
-    wf = _wave.open(_io.BytesIO(_alarm_wav()))
+    loud = max(abs(v) for v in _finish_samples("chime", 50))
+    quiet = max(abs(v) for v in _finish_samples("chime", 10))
+    assert abs(quiet / loud - 0.2) < 0.01, "volume must scale the sound"
+    for k in SOUNDS:
+        assert abs(len(_finish_samples(k)) / RATE * 1000 - SHOWER_MS) < 1.0, \
+            f"the {k} sound is not as long as the rain"
+    wf = _wave.open(_io.BytesIO(_wav(_finish_samples("beep"))))
     cnt = wf.getnframes()
     d = _struct.unpack(f"<{cnt}h", wf.readframes(cnt))
     assert abs(cnt / RATE * 1000 - SHOWER_MS) < 1.0, (

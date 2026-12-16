@@ -29,6 +29,8 @@ if sys.platform != "win32":
 P.SUMMON_EVENT = f"PomodoroTotoro.test.{os.getpid()}"
 P.sharpen_on_scaled_displays()
 P.STATE_FILE = os.path.join(tempfile.gettempdir(), "pomodoro_test_state.json")
+P.LOG_SESSIONS = None       # never write test sessions into the real vault
+P.TRAY = False              # no tray icon from the test copy
 
 root = tk.Tk()
 g = P.Totoro(root)
@@ -628,6 +630,57 @@ try:
         note("quit must refuse while the shower is running")
 finally:
     root.destroy = real_destroy
+    g.reset_to_standard()
+
+print("--- 22. focus blocks land in the vault's focus log ---")
+vault = tempfile.mkdtemp(prefix="pomotoro_vault_")
+g.vault = vault
+try:
+    g.reset_to_standard()
+    g.minutes_text, g.task = "25", "hr fix #admin"
+    g.begin()
+    began = g.started_at
+    g.left = 0.0
+    g.finish(); root.update()
+    path = P.focus_path(vault, began)
+    rows = open(path, encoding="utf-8").read().splitlines() if os.path.exists(path) else []
+    want = f"- {began:%H:%M} | 25m | hr fix | admin | done"
+    if rows != [want]:
+        note(f"a finished block wrote {rows!r}, expected [{want!r}]")
+    if not g.review:
+        note("no review panel after a finished focus block")
+    else:
+        g.review.pick("outcome", "partial")
+        g.review.save(); root.update()
+        rows = open(path, encoding="utf-8").read().splitlines()
+        if rows != [want.replace("done", "partial")]:
+            note(f"the review did not rewrite the line in place: {rows!r}")
+    if g.review:
+        note("the review panel stayed open after saving")
+    # the break it queued is not focus time and must not be logged
+    g.reset(); g.begin(); g.left = 0.0; g.finish(); root.update()
+    if len(open(path, encoding="utf-8").read().splitlines()) != 1:
+        note("a break was written to the focus log")
+    if g.review:
+        g.review.close()
+    # abandoning a block after a few minutes logs it as quit, under a minute not at all
+    g.reset_to_standard()
+    g.minutes_text, g.task = "25", "email"
+    g.begin()
+    g.ends_at -= 5 * 60
+    g.reset_to_standard(); root.update()
+    rows = open(P.focus_path(vault, began), encoding="utf-8").read().splitlines()
+    if not rows[-1].endswith("| 5m | email | admin | quit"):
+        note(f"stopping 5 minutes in logged {rows[-1]!r}")
+    if g.review:
+        g.review.close()
+    g.minutes_text = "25"; g.begin(); g.reset_to_standard(); root.update()
+    if len(open(P.focus_path(vault, began), encoding="utf-8").read().splitlines()) != 2:
+        note("a timer stopped within its first minute was logged")
+finally:
+    if g.review:
+        g.review.close()
+    g.vault = None
     g.reset_to_standard()
 
 print()

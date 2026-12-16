@@ -1,4 +1,32 @@
-# Pomotoro
+# Pomotoro (focus-log fork)
+
+> **This is a fork of [JoshuaWongs/pomotoro](https://github.com/JoshuaWongs/pomotoro)
+> by [Joshua Wong](https://github.com/JoshuaWongs).** The timer, the pixel
+> Totoro, the font, the rain and the tests are his work, and his full commit
+> history is kept here. Go star the original.
+>
+> What this fork adds, for logging focus sessions into an Obsidian vault:
+>
+> - **Writes every focus block to the vault.** One line per session in
+>   `logs/focus/YYYY-MM-DD.md`: `- HH:MM | 25m | task | category | outcome`
+>   (start time, minutes actually focused with pauses left out). Breaks are not
+>   logged. Stopping a block early (after a minute) logs it as `quit`. The vault
+>   is found by walking up from the script to the folder holding `.obsidian`;
+>   `POMOTORO_VAULT` (a path, or `off`) overrides it.
+> - **A small review panel** after each block to set the task, category
+>   (deep / admin / meeting / coaching / personal) and outcome
+>   (done / partial / quit). It is pre-filled (a `#tag` in the task, else the
+>   category that task had last time), Enter saves, Esc keeps the guess.
+> - **A notification-area (tray) icon** with a menu: show/hide him, keep on
+>   top, pause/resume, stop and log, open today's focus log in Obsidian,
+>   finish sound, volume, quit. Hovering shows the time left.
+> - **Softer finish sounds** (chime, singing bowl, kalimba; the original beep
+>   and off are still there) and a volume setting, both picked from the tray.
+>
+> Still standard library only. `python pomodoro.py --selftest` and
+> `python test_timer.py` cover the additions (test section 22 is the log).
+> Everything below is the original README, with the parts this fork changes
+> marked.
 
 A pixel Totoro who sits in the corner of your desktop and times your focus
 sessions.
@@ -154,6 +182,8 @@ not do this himself** — see below.
 
 ## He installs nothing
 
+*(This fork also writes the focus log and adds a tray icon through `Shell_NotifyIconW`; opening today's log uses `os.startfile` on an `obsidian://` link. Still no network access.)*
+
 Worth saying plainly, since you are being asked to download and run a script:
 
 - No dependencies. 18 standard-library modules and nothing else.
@@ -177,6 +207,8 @@ Worth saying plainly, since you are being asked to download and run a script:
 Uninstalling is clicking the `X` on his flank, then deleting the folder.
 
 ## Sessions are not recorded
+
+*(Original behaviour. In this fork they are: see the note at the top.)*
 
 He writes nothing down about your work. No log file, no folder, nothing.
 
