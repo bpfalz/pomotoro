@@ -97,6 +97,8 @@ PALETTE = {
     "K": "#8c8c8c",            # the marks on it
     "E": "#2f2f2f",            # eyes and nose
     "W": "#ffffff", "B": "#ff6b81",
+    "G": "#6cc24a",            # the leaf on his head
+    "V": "#3f8a2c",            # its vein, stem and shaded edge
 }
 
 # the clock face moved off brown to sit with the grey coat and white belly
@@ -133,7 +135,7 @@ def _ear(g, tip_x, base_x, tip_y, base_y, half, ch):
                 g[y][x] = ch
 
 
-def _outline(g, body="DMLCKBWE", ch="O"):
+def _outline(g, body="DMLCKBWEGV", ch="O"):
     src = [row[:] for row in g]
     for y in range(GRID_H):
         for x in range(GRID_W):
@@ -144,6 +146,30 @@ def _outline(g, body="DMLCKBWE", ch="O"):
                 if 0 <= ny < GRID_H and 0 <= nx < GRID_W and src[ny][nx] in body:
                     g[y][x] = ch
                     break
+
+
+def _leaf(g):
+    """A small leaf resting on top of his head, between the ears, tipped a
+    little to one side, with a short stem curling up from the middle."""
+    cx, cy, rx, ry, tilt = 22.0, 10.2, 5.6, 2.5, -0.22
+    cells = []
+    for y in range(GRID_H):
+        for x in range(GRID_W):
+            dx, dy = x - cx, y - cy
+            u = dx * math.cos(tilt) + dy * math.sin(tilt)
+            v = -dx * math.sin(tilt) + dy * math.cos(tilt)
+            if (u / rx) ** 2 + (v / ry) ** 2 <= 1.0:
+                cells.append((x, y, v))
+    for x, y, v in cells:
+        g[y][x] = "V" if v > ry * 0.75 else "G"
+    for x in range(20, 25):                         # the midrib
+        g[round(cy + (x - cx) * math.tan(tilt))][x] = "V"
+    for x in range(18, 27):                         # no gap under it
+        y = max(y for cx_, y, _ in cells if cx_ == x) + 1 if any(c[0] == x for c in cells) else None
+        while y is not None and y < GRID_H and g[y][x] == ".":
+            g[y][x] = "M"
+            y += 1
+    g[8][21], g[7][21], g[6][20] = "V", "V", "V"    # the stem
 
 
 def build_sprite():
@@ -195,6 +221,7 @@ def build_sprite():
     for bx in (11, 31):
         for dx in range(2):
             g[24][bx + dx] = "B"
+    _leaf(g)
     _outline(g)
     return ["".join(r) for r in g]
 
