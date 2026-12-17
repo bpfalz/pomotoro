@@ -169,7 +169,7 @@ def _leaf(g):
         while y is not None and y < GRID_H and g[y][x] == ".":
             g[y][x] = "M"
             y += 1
-    for x, y in ((23, 8), (23, 7), (22, 6), (21, 5)):   # the stem, leaning left
+    for x, y in ((20, 7), (20, 6), (19, 5), (18, 4)):   # the stem, leaning left
         g[y][x] = "V"
 
 
