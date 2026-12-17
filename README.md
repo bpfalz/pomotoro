@@ -5,7 +5,7 @@
 > Totoro, the font, the rain and the tests are his work, and his full commit
 > history is kept here. Go star the original.
 >
-> What this fork adds, for logging focus sessions into an Obsidian vault:
+> What this fork adds, mostly for logging focus sessions into an Obsidian vault:
 >
 > - **Writes every focus block to the vault.** One line per session in
 >   `logs/focus/YYYY-MM-DD.md`: `- HH:MM | 25m | task | category | outcome`
@@ -22,6 +22,11 @@
 >   finish sound, volume, quit. Hovering shows the time left.
 > - **Softer finish sounds** (chime, singing bowl, kalimba; the original beep
 >   and off are still there) and a volume setting, both picked from the tray.
+> - **A leaf on his head.** Drawn in code like the rest of him, with a little
+>   stem.
+>
+>   <img src="assets/leaf-totoro.png" alt="Pixel Totoro with a small green leaf on his head" width="132">
+>
 >
 > Still standard library only. `python pomodoro.py --selftest` and
 > `python test_timer.py` cover the additions (test section 22 is the log).
