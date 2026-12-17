@@ -150,8 +150,8 @@ def _outline(g, body="DMLCKBWEGV", ch="O"):
 
 def _leaf(g):
     """A small leaf resting on top of his head, between the ears, tipped a
-    little to one side, with a short stem curling up from the middle."""
-    cx, cy, rx, ry, tilt = 22.0, 10.2, 5.6, 2.5, -0.22
+    little to one side, with a short stem curling up and to the right."""
+    cx, cy, rx, ry, tilt = 22.0, 10.2, 5.6, 2.5, 0.22
     cells = []
     for y in range(GRID_H):
         for x in range(GRID_W):
@@ -169,7 +169,8 @@ def _leaf(g):
         while y is not None and y < GRID_H and g[y][x] == ".":
             g[y][x] = "M"
             y += 1
-    g[8][21], g[7][21], g[6][20] = "V", "V", "V"    # the stem
+    for x, y in ((23, 8), (23, 7), (24, 6), (25, 5)):   # the stem, leaning right
+        g[y][x] = "V"
 
 
 def build_sprite():
